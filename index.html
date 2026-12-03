@@ -256,6 +256,8 @@ const MAX_GUESTS = 6;               // + host = 7 people
 const PEER_OPTS = { debug: 1 };
 const EMOJIS = ['👍', '❤️', '😂', '👏', '🎉', '😮'];
 const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+// iPhone/iPad (newer iPads report themselves as Mac with touch)
+const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const CAN_SHARE = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) && !IS_MOBILE;
 
 function store(k, v) {
@@ -282,7 +284,7 @@ let timerInt = null, startTime = 0, ringInt = null, audioCtx = null;
 let localTile = null, pinnedId = null, autoPinned = false;
 let camTrack = null, screenTrack = null, hasMultiCam = false;
 let panel = null, unread = 0;
-const analysers = new Map(); let localMeter = null, localClone = null, meterInt = null;
+let localMeter = null, localClone = null, meterInt = null;
 let lastMutedWarn = 0, mutedTalkSince = 0;
 
 function show(id) {
@@ -297,6 +299,8 @@ function sanitizeState(s) {
   return { mic: s.mic !== false, cam: s.cam !== false, hand: !!s.hand, screen: !!s.screen };
 }
 function ensureAudioCtx() {
+  // On iPhone, Web Audio running next to a call can silence the call's sound – don't use it there.
+  if (IS_IOS) return;
   try {
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (audioCtx.state === 'suspended') audioCtx.resume();
@@ -639,7 +643,7 @@ function enterCall() {
   renderTileState(myId);
   startMeters();
   const a = localStream.getAudioTracks()[0];
-  if (a) { localClone = a.clone(); localClone.enabled = true; localMeter = makeAnalyser(new MediaStream([localClone])); }
+  if (a && audioCtx) { localClone = a.clone(); localClone.enabled = true; localMeter = makeAnalyser(new MediaStream([localClone])); }
   updateControls(); updateTop();
 }
 
@@ -727,8 +731,8 @@ function attachCall(call) {
     if (v.srcObject !== s) v.srcObject = s;
     tile.dataset.hasVideo = s.getVideoTracks().length ? '1' : '0';
     renderTileState(id);
+    v.muted = false; v.volume = 1;
     v.play().catch(() => $('tapSound').classList.remove('hidden'));
-    if (!analysers.has(id)) { const m = makeAnalyser(s); if (m) analysers.set(id, m); }
     if (!timerInt) startTimer();
   });
   const gone = () => { const q = parts.get(id); if (q && q.call === call) removeParticipant(id); };
@@ -751,7 +755,6 @@ function attachCall(call) {
 function removeParticipant(id, silent) {
   const p = parts.get(id); if (!p) return;
   parts.delete(id);
-  const m = analysers.get(id); if (m) { try { m.src.disconnect(); } catch (e) {} analysers.delete(id); }
   if (p.call) { try { p.call.close(); } catch (e) {} }
   if (isHost && p.conn) { try { p.conn.close(); } catch (e) {} }
   if (p.tile) p.tile.remove();
@@ -823,10 +826,20 @@ function levelOf(m) {
   let s = 0; for (let i = 0; i < m.buf.length; i++) { const x = (m.buf[i] - 128) / 128; s += x * x; }
   return Math.sqrt(s / m.buf.length);
 }
+function remoteLevel(p) {
+  try {
+    const pc = p.call && p.call.peerConnection; if (!pc) return 0;
+    const r = pc.getReceivers().find(x => x.track && x.track.kind === 'audio');
+    if (!r || !r.getSynchronizationSources) return 0;
+    const s = r.getSynchronizationSources();
+    return s.length ? (s[0].audioLevel || 0) : 0;
+  } catch (e) { return 0; }
+}
 function startMeters() {
   if (meterInt) return;
   meterInt = setInterval(() => {
-    analysers.forEach((m, id) => { const t = tileFor(id); if (t) t.classList.toggle('speaking', levelOf(m) > 0.035); });
+    // remote speakers: level reported by the connection itself (no Web Audio on the remote sound)
+    parts.forEach(p => { if (p.tile) p.tile.classList.toggle('speaking', remoteLevel(p) > 0.03); });
     if (localMeter && localTile) {
       const a = localStream.getAudioTracks()[0];
       const talking = levelOf(localMeter) > 0.05;
@@ -842,8 +855,6 @@ function startMeters() {
 }
 function stopMeters() {
   clearInterval(meterInt); meterInt = null;
-  analysers.forEach(m => { try { m.src.disconnect(); } catch (e) {} });
-  analysers.clear();
   if (localMeter) { try { localMeter.src.disconnect(); } catch (e) {} localMeter = null; }
   if (localClone) { localClone.stop(); localClone = null; }
 }
@@ -1165,6 +1176,10 @@ $('peopleBtn').onclick = () => openPanel('people');
 $('moreBtn').onclick = openMore;
 $('hangBtn').onclick = () => isHost ? hostHangup() : guestHangup();
 $('waitCancel').onclick = () => guestHangup();
+// Any tap during a call re-tries playing remote sound that the browser held back (iPhone)
+$('call').addEventListener('click', () => {
+  document.querySelectorAll('.tile:not(.me) video').forEach(v => { if (v.paused) v.play().catch(() => {}); });
+}, true);
 $('tapSound').onclick = () => {
   document.querySelectorAll('.tile video').forEach(v => v.play().catch(() => {}));
   $('tapSound').classList.add('hidden');
