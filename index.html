@@ -38,6 +38,10 @@
   .preview { width:200px; aspect-ratio:3/4; object-fit:cover; border-radius:16px; background:#000; transform:scaleX(-1); }
   .warn { background:#4a3a12; color:#ffd479; padding:10px 14px; border-radius:10px; max-width:480px; font-size:.9rem; }
   .err { color:#ff8a80; }
+  #ringSetup { width:100%; display:flex; flex-direction:column; gap:10px; align-items:center; }
+  #ringSetup.hidden { display:none; }
+  .steps { margin:0; padding-inline-start:20px; text-align:right; line-height:1.6; font-size:.9rem; width:100%; }
+  .steps a { color:#7fd6a8; }
   .pulse { animation: pulse 1.4s infinite; }
   @keyframes pulse { 50% { opacity:.4; } }
 
@@ -142,6 +146,22 @@
   <button class="big primary" id="startVideo">🎥 פתח שיחת וידאו</button>
   <button class="big" id="startAudio">📞 פתח שיחה קולית</button>
   <p id="homeErr" class="err"></p>
+  <div class="card">
+    <div class="label">🔔 צלצול גם כשהאפליקציה סגורה</div>
+    <button id="ringToggle" class="small">הפעל צלצול</button>
+    <div id="ringSetup" class="hidden">
+      <ol class="steps">
+        <li>בטלפון: התקינו את האפליקציה החינמית <b>ntfy</b> (Google Play / App Store).</li>
+        <li>באפליקציה לחצו + והירשמו לנושא הזה:
+          <div class="linkbox"><input id="ringTopic" class="text ltr" readonly><button id="ringCopy" class="small">העתק</button></div></li>
+        <li>באנדרואיד, לצלצול שלא מפסיק: בהגדרות של ntfy הפעילו Keep alerting for highest priority.</li>
+        <li>במחשב: <a id="ringWeb" target="_blank" rel="noopener">פתחו את הנושא בדפדפן</a>, הירשמו ואשרו התראות. הדפדפן צריך לרוץ ברקע.</li>
+        <li><b>שלחו את הקישור מחדש</b> – הקישור למטה התעדכן.</li>
+      </ol>
+      <button id="ringTest" class="small">📲 שלח צלצול לבדיקה</button>
+      <div class="label">ההתראות עוברות דרך השרת של ntfy.sh, כולל שם המתקשר. אל תשתפו את שם הנושא.</div>
+    </div>
+  </div>
   <div class="card">
     <div class="label">הקישור הקבוע שלכם</div>
     <div class="linkbox">
@@ -291,7 +311,52 @@ function show(id) {
   document.querySelectorAll('body > section').forEach(s => s.classList.add('hidden'));
   $(id).classList.remove('hidden');
 }
-function roomLink() { return location.origin + location.pathname + '?room=' + encodeURIComponent(roomId); }
+function roomLink() {
+  return location.origin + location.pathname + '?room=' + encodeURIComponent(roomId) +
+    (store('sicha-ring') === '1' ? '&ring=1' : '');
+}
+
+/* ---------- Ringing a closed app (push notification through ntfy.sh) ---------- */
+const RING_SERVER = 'https://ntfy.sh';
+const RING_EVERY = 10000, RING_TIMES = 6, RING_GIVE_UP = 90000;
+const canRing = !!roomParam && params.get('ring') === '1';   // guest side
+let ringTimers = [], connectTimer = null;
+
+// The topic is a hash of the room id, so the room id itself is not the topic name.
+async function ringTopic() {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('ring:' + roomId));
+  return 'sicha-' + Array.from(new Uint8Array(h).slice(0, 16), b => b.toString(16).padStart(2, '0')).join('');
+}
+async function sendRing(caller) {
+  const topic = await ringTopic();
+  const msg = { topic, title: '📞 שיחה נכנסת', message: caller + ' מתקשר/ת – הקישו כדי לענות', priority: 5 };
+  if (location.protocol !== 'file:') msg.click = location.origin + location.pathname + '?answer=' + topic;
+  const res = await fetch(RING_SERVER, { method: 'POST', body: JSON.stringify(msg) });
+  if (!res.ok) throw new Error('ring failed: ' + res.status);
+}
+// Ring again and again until the host answers. Starts after a few seconds, so an open app can answer first.
+function startCalling() {
+  const ring = () => sendRing(myName).catch(e => console.warn(e));
+  for (let i = 0; i < RING_TIMES; i++) {
+    ringTimers.push(setTimeout(() => { $('waitText').textContent = '📲 מצלצל...'; ring(); }, 4000 + i * RING_EVERY));
+  }
+  ringTimers.push(setTimeout(() => guestEnd('אין מענה', 'המארח לא ענה. נסו שוב מאוחר יותר.'), RING_GIVE_UP));
+}
+function stopCalling() {
+  ringTimers.forEach(clearTimeout); ringTimers = [];
+  clearTimeout(connectTimer); connectTimer = null;
+}
+
+async function renderRingSetup() {
+  const on = store('sicha-ring') === '1';
+  $('ringToggle').textContent = on ? 'כבה צלצול' : 'הפעל צלצול';
+  $('ringSetup').classList.toggle('hidden', !on);
+  $('homeLink').value = roomLink();
+  if (!on) return;
+  const topic = await ringTopic();
+  $('ringTopic').value = topic;
+  $('ringWeb').href = RING_SERVER + '/' + topic;
+}
 function safeSend(conn, msg) { try { if (conn && conn.open) conn.send(msg); } catch (e) {} }
 function cleanName(n, fallback) { return String(n || '').trim().slice(0, 30) || fallback; }
 function sanitizeState(s) {
@@ -548,14 +613,11 @@ function join() {
   show('waiting'); $('waitText').textContent = 'מתחבר...';
   peer = new Peer(PEER_OPTS);
   peer.on('open', id => {
+    const first = !myId;
     myId = id;
-    hostConn = peer.connect(roomId, { reliable: true });
-    hostConn.on('open', () => {
-      safeSend(hostConn, { t: 'hello', name: myName });
-      $('waitText').textContent = 'ממתין לאישור מהמארח...';
-    });
-    hostConn.on('data', guestOnData);
-    hostConn.on('close', () => guestEnd('השיחה הסתיימה', 'המארח סגר את החדר.'));
+    if (!first) return;          // reconnect to the signalling server
+    connectHost();
+    if (canRing) startCalling();
   });
   peer.on('call', call => {
     if (!allowed.has(call.peer)) { call.close(); return; }
@@ -565,14 +627,41 @@ function join() {
   peer.on('error', e => {
     console.warn(e);
     if (inCall) return;
-    if (e.type === 'peer-unavailable') guestEnd('החדר לא פתוח כרגע', 'בקשו מהמארח לפתוח את הדף ונסו שוב.');
+    if (e.type === 'peer-unavailable' && canRing) {   // host's app is closed: keep trying while it rings
+      clearTimeout(connectTimer); connectTimer = setTimeout(connectHost, 3000);
+    }
+    else if (e.type === 'peer-unavailable') guestEnd('החדר לא פתוח כרגע', 'בקשו מהמארח לפתוח את הדף ונסו שוב.');
     else if (['network', 'server-error', 'socket-error', 'browser-incompatible'].includes(e.type))
       guestEnd('לא ניתן להתחבר', 'בדקו את החיבור לאינטרנט ונסו שוב.');
   });
 }
 
+function connectHost() {
+  if (leaving || !peer || peer.destroyed) return;
+  clearTimeout(connectTimer);
+  const old = hostConn;
+  const conn = hostConn = peer.connect(roomId, { reliable: true });
+  if (old) { try { old.close(); } catch (e) {} }
+  let opened = false;
+  conn.on('open', () => {
+    if (conn !== hostConn) return;
+    opened = true; clearTimeout(connectTimer);
+    safeSend(conn, { t: 'hello', name: myName });
+    $('waitText').textContent = 'ממתין לאישור מהמארח...';
+  });
+  conn.on('data', d => { if (conn === hostConn) guestOnData(d); });
+  conn.on('close', () => {
+    if (conn !== hostConn) return;
+    if (canRing && !inCall && !opened) return;       // still ringing, a retry is coming
+    guestEnd('השיחה הסתיימה', 'המארח סגר את החדר.');
+  });
+  // a sleeping phone may never answer the attempt, so start a fresh one
+  if (canRing) connectTimer = setTimeout(connectHost, 12000);
+}
+
 function guestOnData(d) {
   if (!d || typeof d !== 'object') return;
+  if (['welcome', 'declined', 'locked', 'full'].includes(d.t)) stopCalling();
   if (d.t === 'welcome') {
     allowed.add(roomId); names.set(roomId, cleanName(d.hostName, 'המארח'));
     states.set(roomId, sanitizeState(d.hostState));
@@ -619,6 +708,7 @@ function guestHangup() {
 }
 function guestEnd(title, text) {
   if (leaving) return; leaving = true;
+  stopCalling();
   [...parts.keys()].forEach(id => removeParticipant(id, true));
   leaveCallUI();
   try { if (hostConn) hostConn.close(); } catch (e) {}
@@ -1208,7 +1298,8 @@ $('resetBtn').onclick = () => {
     return;
   }
   roomId = makeId(); store('sicha-room', roomId);
-  $('homeLink').value = roomLink();
+  renderRingSetup();
+  if (store('sicha-ring') === '1') toast('🔔 הירשמו ב-ntfy לנושא החדש');
   resetArmed = false;
   $('resetBtn').textContent = '✓ נוצר קישור חדש';
   setTimeout(() => $('resetBtn').textContent = '🔄 צור קישור חדש', 2500);
@@ -1234,10 +1325,21 @@ if (roomParam) {
   show('join');
   initPreview();
 } else {
-  $('homeLink').value = roomLink();
+  renderRingSetup();
   if (location.protocol === 'file:') $('fileWarn').classList.remove('hidden');
   show('home');
+  const answer = params.get('answer');     // opened by tapping a ring notification
+  if (answer) ringTopic().then(topic => {
+    $('homeErr').textContent = answer === topic
+      ? '📲 מצלצלים אליכם! לחצו "פתח שיחה" כדי לענות.'
+      : 'פתחו את ההתראה בדפדפן שבו הגדרתם את הצלצול.';
+  });
 }
+$('ringToggle').onclick = () => { store('sicha-ring', store('sicha-ring') === '1' ? '0' : '1'); renderRingSetup(); };
+$('ringCopy').onclick = () => copyText($('ringTopic').value, $('ringCopy'));
+$('ringTest').onclick = () => sendRing('בדיקה')
+  .then(() => toast('📲 נשלח – בדקו את הטלפון'))
+  .catch(() => toast('❌ השליחה נכשלה'));
 </script>
 </body>
 </html>
