@@ -42,6 +42,10 @@
   #ringSetup.hidden { display:none; }
   .steps { margin:0; padding-inline-start:20px; text-align:right; line-height:1.6; font-size:.9rem; width:100%; }
   .steps a { color:#7fd6a8; }
+  #contactList { width:100%; }
+  #contactForm { width:100%; display:flex; flex-direction:column; gap:8px; }
+  #contactForm.hidden { display:none; }
+  #contactForm input { flex:none; width:100%; }
   .pulse { animation: pulse 1.4s infinite; }
   @keyframes pulse { 50% { opacity:.4; } }
 
@@ -147,6 +151,17 @@
   <button class="big" id="startAudio">📞 פתח שיחה קולית</button>
   <p id="homeErr" class="err"></p>
   <div class="card">
+    <div class="label">👥 אנשי קשר</div>
+    <div id="contactList"></div>
+    <button id="contactAddBtn" class="small">➕ הוסף איש קשר</button>
+    <form id="contactForm" class="hidden" autocomplete="off">
+      <input id="contactName" class="text" placeholder="שם" maxlength="30">
+      <input id="contactLink" class="text ltr" placeholder="הדביקו כאן את הקישור שקיבלתם">
+      <button class="small primary" type="submit">שמור</button>
+      <div id="contactErr" class="err"></div>
+    </form>
+  </div>
+  <div class="card">
     <div class="label">🔔 צלצול גם כשהאפליקציה סגורה</div>
     <button id="ringToggle" class="small">הפעל צלצול</button>
     <div id="ringSetup" class="hidden">
@@ -206,6 +221,7 @@
   <button class="big primary" id="joinBtn" disabled>הצטרף לשיחה</button>
   <button id="retryBtn" class="hidden">נסה שוב</button>
   <p id="joinErr" class="err"></p>
+  <button class="small" data-home>🏠 למסך הראשי</button>
 </section>
 
 <!-- Guest: waiting for approval -->
@@ -237,6 +253,7 @@
   <h2 id="endedTitle">השיחה הסתיימה</h2>
   <p id="endedText"></p>
   <button class="big primary" id="againBtn">הצטרף שוב</button>
+  <button data-home>🏠 למסך הראשי</button>
 </section>
 
 <!-- Popups -->
@@ -1318,14 +1335,64 @@ window.addEventListener('beforeunload', () => {
   if (isHost) broadcast({ t: 'end' }); else safeSend(hostConn, { t: 'bye' });
 });
 
+/* ---------- Contacts (saved on this device only) ---------- */
+function loadContacts() {
+  try {
+    const l = JSON.parse(store('sicha-contacts') || '[]');
+    return Array.isArray(l) ? l.filter(c => c && typeof c.room === 'string') : [];
+  } catch (e) { return []; }
+}
+function saveContacts(l) { store('sicha-contacts', JSON.stringify(l)); renderContacts(); }
+// accepts a bare link or a whole pasted message that contains one
+function parseLink(text) {
+  const room = /[?&]room=([A-Za-z0-9_-]{1,64})/.exec(text);
+  return room ? { room: room[1], ring: /[?&]ring=1(?![0-9])/.test(text) } : null;
+}
+function callContact(c) {
+  try { sessionStorage.setItem('sicha-call', c.room); } catch (e) {}
+  location.href = location.pathname + '?room=' + encodeURIComponent(c.room) + (c.ring ? '&ring=1' : '');
+}
+function renderContacts() {
+  const box = $('contactList'); box.textContent = '';
+  loadContacts().forEach(c => {
+    const row = document.createElement('div'); row.className = 'person';
+    const n = document.createElement('div'); n.className = 'pname';
+    n.textContent = c.name + (c.ring ? '' : ' (בלי צלצול)');
+    const call = document.createElement('button'); call.className = 'small primary'; call.textContent = '📞 התקשר';
+    call.onclick = () => callContact(c);
+    const del = document.createElement('button'); del.className = 'small'; del.textContent = '🗑️';
+    del.title = 'מחק';
+    del.onclick = () => confirmClick(del, 'למחוק?', () => saveContacts(loadContacts().filter(x => x.room !== c.room)));
+    row.append(n, call, del); box.appendChild(row);
+  });
+}
+$('contactAddBtn').onclick = () => $('contactForm').classList.toggle('hidden');
+$('contactForm').onsubmit = e => {
+  e.preventDefault();
+  const name = cleanName($('contactName').value, ''), link = parseLink($('contactLink').value);
+  const err = !name ? 'נא להזין שם.' : !link ? 'זה לא נראה כמו קישור לשיחה.' :
+    link.room === roomId ? 'זה הקישור שלכם. צריך את הקישור של האדם השני.' : '';
+  $('contactErr').textContent = err;
+  if (err) return;
+  saveContacts(loadContacts().filter(x => x.room !== link.room).concat({ name, room: link.room, ring: link.ring }));
+  $('contactForm').reset(); $('contactForm').classList.add('hidden');
+};
+document.querySelectorAll('[data-home]').forEach(b => b.onclick = () => {
+  if (localStream) localStream.getTracks().forEach(t => t.stop());
+  location.href = location.pathname;
+});
+
 /* ---------- Init ---------- */
 $('hostName').value = myName;
 $('guestName').value = myName;
 if (roomParam) {
   show('join');
-  initPreview();
+  let calling = false;
+  try { calling = sessionStorage.getItem('sicha-call') === roomId; sessionStorage.removeItem('sicha-call'); } catch (e) {}
+  initPreview().then(() => { if (calling && localStream && myName) join(); });
 } else {
   renderRingSetup();
+  renderContacts();
   if (location.protocol === 'file:') $('fileWarn').classList.remove('hidden');
   show('home');
   const answer = params.get('answer');     // opened by tapping a ring notification
