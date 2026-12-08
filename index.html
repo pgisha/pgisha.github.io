@@ -335,7 +335,7 @@ function roomLink() {
 
 /* ---------- Ringing a closed app (push notification through ntfy.sh) ---------- */
 const RING_SERVER = 'https://ntfy.sh';
-const RING_EVERY = 3000, RING_TIMES = 20, RING_GIVE_UP = 90000;
+const RING_EVERY = 10000, RING_TIMES = 6, RING_GIVE_UP = 90000;
 const canRing = !!roomParam && params.get('ring') === '1';   // guest side
 let ringTimers = [], connectTimer = null;
 
